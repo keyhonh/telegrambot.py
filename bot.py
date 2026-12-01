@@ -41,6 +41,7 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
+    ChatJoinRequestHandler,
     ChatMemberHandler,
     ConversationHandler,
     ContextTypes,
@@ -58,9 +59,8 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")    # <-- o'z Telegram ID raqam
 # id: kanal username'i ("@kanalim") yoki -100... ko'rinishidagi ID
 REQUIRED_CHANNELS = [
     {"id": "@keyhon", "title": "📢 Asosiy kanal", "url": "https://t.me/keyhon"},
-    {"id": "@sevgisizhayoth", "title": "📢 Ikkinchi kanal", "url": "https://t.me/+4wdIhmwleHE1NTEy"},
     # Kerak bo'lsa yana qo'shishingiz mumkin:
-    {"id": "-1003860693315", "title": "💬 Muhokama guruh", "url": "https://t.me/+3Fz0sY6URQNiNWVi"},
+    {"id": "-1003860693315", "title": "📢 Ikkinchi kanal", "url": "https://t.me/+3Fz0sY6URQNiNWVi"},
 ]
 
 DB_PATH = "admin_panel.db"
@@ -228,6 +228,26 @@ def db_init():
             added_at TEXT
         )
     """)
+    # Majburiy kanallarga yuborilgan qo'shilish so'rovlari (zayavka)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS join_requests (
+            user_id INTEGER,
+            channel_key TEXT,
+            requested_at TEXT,
+            PRIMARY KEY (user_id, channel_key)
+        )
+    """)
+    # Haftalik testning yuborilgan poll'lari (natijani hisoblash uchun)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS weekly_polls (
+            poll_id TEXT PRIMARY KEY,
+            chat_id INTEGER,
+            message_id INTEGER,
+            correct_pos INTEGER,
+            sent_date TEXT,
+            reported INTEGER DEFAULT 0
+        )
+    """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -372,17 +392,66 @@ CHOOSE_BUTTON_TEXT = "Iltimos, quyidagi tugmalardan birini tanlang 👇"
 # ----------------------------------------------------------------------
 # MAJBURIY OBUNA
 # ----------------------------------------------------------------------
+def channel_key(ch_id) -> str:
+    """Kanalni solishtirish uchun yagona kalit: '@username' (kichik harf) yoki raqamli ID."""
+    return str(ch_id).strip().lower()
+
+
+def chat_key_candidates(chat) -> set:
+    keys = {channel_key(chat.id)}
+    if getattr(chat, "username", None):
+        keys.add(channel_key("@" + chat.username))
+    return keys
+
+
+def has_join_request(user_id: int, ch_id) -> bool:
+    row = db_query(
+        "SELECT 1 FROM join_requests WHERE user_id=? AND channel_key=?",
+        (user_id, channel_key(ch_id)), fetch="one",
+    )
+    return row is not None
+
+
+async def join_request_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Foydalanuvchi majburiy kanalga qo'shilish so'rovini (zayavka) yuborganda ishga tushadi."""
+    req = update.chat_join_request
+    if not req:
+        return
+    keys = chat_key_candidates(req.chat)
+    for ch in REQUIRED_CHANNELS:
+        if channel_key(ch["id"]) in keys:
+            db_query(
+                "INSERT OR REPLACE INTO join_requests (user_id, channel_key, requested_at) VALUES (?, ?, ?)",
+                (req.from_user.id, channel_key(ch["id"]), now_tk().isoformat()),
+            )
+            break
+
+
 async def get_not_subscribed(bot, user_id: int):
+    """Obuna bo'lmagan kanallar ro'yxati. So'rov (zayavka) yuborganlar obuna bo'lgan hisoblanadi."""
     if not REQUIRED_CHANNELS:
         return []
     missing = []
     for ch in REQUIRED_CHANNELS:
         try:
             member = await bot.get_chat_member(ch["id"], user_id)
-            if member.status not in ("member", "administrator", "creator"):
-                missing.append(ch)
+            is_member = member.status in ("member", "administrator", "creator") or (
+                member.status == "restricted" and getattr(member, "is_member", True)
+            )
+            if is_member:
+                # Haqiqiy a'zo — eski so'rov yozuvi kerak emas (keyin chiqib ketsa, yana aniqlanadi)
+                db_query(
+                    "DELETE FROM join_requests WHERE user_id=? AND channel_key=?",
+                    (user_id, channel_key(ch["id"])),
+                )
+                continue
+            if has_join_request(user_id, ch["id"]):
+                continue  # so'rov yuborgan, admin hali qabul qilmagan
+            missing.append(ch)
         except Exception as e:
             logger.warning(f"Obuna tekshiruvida xato ({ch['id']}): {e}")
+            if has_join_request(user_id, ch["id"]):
+                continue
             missing.append(ch)
     return missing
 
@@ -393,41 +462,89 @@ def build_subscribe_keyboard(missing):
     return InlineKeyboardMarkup(keyboard)
 
 
-async def send_subscribe_prompt(bot, chat_id, missing):
-    await bot.send_message(
+def subscribe_prompt_text(missing) -> str:
+    """Aynan qaysi kanal(lar)ga obuna bo'lmagani ko'rsatiladi."""
+    names = "\n".join(f"• {ch['title']}" for ch in missing)
+    return (
+        "🔒 Botdan foydalanish uchun quyidagi kanal(lar)ga obuna bo'lishingiz kerak:\n\n"
+        f"{names}\n\n"
+        "Obuna bo'lgach (yoki so'rov yuborgach) \"✅ Tekshirish\" tugmasini bosing 👇"
+    )
+
+
+_LAST_PROMPT = {}   # user_id -> oxirgi obuna xabari ID'si (eskisini o'chirib, chatni to'ldirmaslik uchun)
+
+
+async def send_subscribe_prompt(bot, chat_id, missing, user_id: int = None):
+    key = user_id if user_id is not None else chat_id
+    old = _LAST_PROMPT.pop(key, None)
+    if old:
+        try:
+            await bot.delete_message(chat_id, old)
+        except Exception:
+            pass
+    msg = await bot.send_message(
         chat_id,
-        SUBSCRIBE_PROMPT,
+        subscribe_prompt_text(missing),
         reply_markup=build_subscribe_keyboard(missing),
     )
+    _LAST_PROMPT[key] = msg.message_id
 
 
 async def ensure_subscription(bot, user_id: int, chat_id: int) -> bool:
     """
-    Obunani tekshiradi, lekin obuna bo'lmagan foydalanuvchiga
-    majburiy obuna xabarini faqat BIR MARTA yuboradi.
-
-    Foydalanuvchi obuna bo'lgach, keyingi xabarlarida qayta so'ralmaydi.
-    Agar keyinchalik kanaldan chiqsa, yana bir marta so'raladi.
+    Har safar obunani tekshiradi. Obuna bo'lmagan (yoki keyin chiqib ketgan)
+    foydalanuvchiga har gal aynan qaysi kanalga obuna bo'lishi kerakligi ko'rsatiladi.
     """
     missing = await get_not_subscribed(bot, user_id)
-
-    row = db_query(
-        "SELECT subscribed, subscribe_prompted FROM users WHERE user_id=?",
-        (user_id,),
-        fetch="one",
-    )
-    prompted = bool(row and row[1])
-
     if missing:
         db_query("UPDATE users SET subscribed=0 WHERE user_id=?", (user_id,))
-        if not prompted:
-            await send_subscribe_prompt(bot, chat_id, missing)
-            db_query("UPDATE users SET subscribe_prompted=1 WHERE user_id=?", (user_id,))
+        try:
+            await send_subscribe_prompt(bot, chat_id, missing, user_id)
+        except Exception as e:
+            logger.warning(f"Obuna xabarini yuborib bo'lmadi ({user_id}): {e}")
         return False
 
-    # Obuna tasdiqlandi.
     db_query("UPDATE users SET subscribed=1, subscribe_prompted=0 WHERE user_id=?", (user_id,))
     return True
+
+
+async def callback_sub_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """
+    Inline tugmalar uchun tekshiruv. Adminlar va guruhlar tekshirilmaydi.
+    Obuna bo'lmagan yoki bloklangan foydalanuvchi uchun False qaytaradi.
+    """
+    query = update.callback_query
+    user = query.from_user
+    if is_admin(user.id):
+        return True
+    chat = query.message.chat if query.message else None
+    if chat is not None and chat.type != "private":
+        return True   # guruhlarda obuna so'ralmaydi
+    if is_blocked(user.id):
+        await query.answer()
+        return False
+    missing = await get_not_subscribed(context.bot, user.id)
+    if missing:
+        db_query("UPDATE users SET subscribed=0 WHERE user_id=?", (user.id,))
+        await query.answer("🔒 Avval kanallarga obuna bo'ling.", show_alert=True)
+        if chat is not None:
+            try:
+                await send_subscribe_prompt(context.bot, chat.id, missing, user.id)
+            except Exception as e:
+                logger.warning(f"Obuna xabarini yuborib bo'lmadi ({user.id}): {e}")
+        return False
+    return True
+
+
+async def message_sub_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Suhbat (conversation) boshlanishida: admin bo'lmasa bloklanish va obunani tekshiradi."""
+    uid = update.effective_user.id
+    if is_admin(uid):
+        return True
+    if is_blocked(uid):
+        return False
+    return await ensure_subscription(context.bot, uid, update.effective_chat.id)
 
 
 async def check_sub_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -437,6 +554,7 @@ async def check_sub_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.answer(NOT_SUBSCRIBED_ALERT, show_alert=True)
         return
     await query.answer("✅ Tekshirildi")
+    _LAST_PROMPT.pop(query.from_user.id, None)
     try:
         await query.message.delete()
     except Exception:
@@ -556,6 +674,8 @@ async def send_category_content(context: ContextTypes.DEFAULT_TYPE, chat_id: int
 
 async def toggle_favorite_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if not await callback_sub_ok(update, context):
+        return
     cat_id = int(query.data.split(":")[1])
     user_id = query.from_user.id
 
@@ -581,6 +701,8 @@ async def toggle_favorite_callback(update: Update, context: ContextTypes.DEFAULT
 
 async def view_category_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if not await callback_sub_ok(update, context):
+        return
     await query.answer()
     cat_id = int(query.data.split(":")[1])
     row = db_query("SELECT name FROM categories WHERE id=?", (cat_id,), fetch="one")
@@ -606,6 +728,8 @@ async def favorites_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def search_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await message_sub_ok(update, context):
+        return ConversationHandler.END
     await update.message.reply_text(
         "🔍 Qidirmoqchi bo'lgan bo'lim nomini (yoki bir qismini) yozing:\n\nBekor qilish uchun /cancel"
     )
@@ -872,8 +996,7 @@ async def quiz_level_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     if level not in LEVELS:
         await query.answer()
         return
-    if not is_admin(user.id) and is_blocked(user.id):
-        await query.answer()
+    if not await callback_sub_ok(update, context):
         return
 
     app = context.application
@@ -1087,29 +1210,30 @@ async def quiz_stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ----------------------------------------------------------------------
 # 🏆 REYTING — har bir o'yinchi uchun daraja bo'yicha eng past va eng yuqori foiz
 # ----------------------------------------------------------------------
-def _pct_range(min_pct, max_pct) -> str:
-    if min_pct is None:
-        return "—"
-    if min_pct == max_pct:
-        return f"{max_pct}%"
+def _pct_range(games, min_pct, max_pct) -> str:
+    """Daraja natijasi: o'ynamagan — '- - -', bir marta — '- - 80%', ikki va undan ko'p — '60% - 80%'."""
+    if not games or max_pct is None:
+        return "- - -"
+    if games == 1:
+        return f"- - {max_pct}%"
     return f"{min_pct}% - {max_pct}%"
 
 
 async def leaderboard_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = db_query(
-        "SELECT user_id, first_name, level, min_pct, max_pct FROM quiz_stats", fetch="all"
+        "SELECT user_id, first_name, level, games, min_pct, max_pct FROM quiz_stats", fetch="all"
     )
     players = {}
-    for uid, name, level, mn, mx in rows:
+    for uid, name, level, games, mn, mx in rows:
         p = players.setdefault(uid, {"name": name, "levels": {}})
         p["name"] = name or p["name"]
-        p["levels"][level] = (mn, mx)
+        p["levels"][level] = (games, mn, mx)
 
     if not players:
         text = "🏆 Hozircha hech kim viktorinada qatnashmagan.\nBirinchi bo'ling! 🎮"
     else:
         def score(p):
-            return sum(p["levels"].get(k, (0, 0))[1] for k in LEVEL_ORDER)
+            return sum((p["levels"].get(k, (0, None, 0))[2] or 0) for k in LEVEL_ORDER)
 
         ranked = sorted(players.values(), key=score, reverse=True)[:10]
         medals = ["🥇", "🥈", "🥉"]
@@ -1118,8 +1242,8 @@ async def leaderboard_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
             prefix = medals[i] if i < 3 else f"{i + 1}."
             lines = [f"{prefix} <b>{html.escape(p['name'] or 'Foydalanuvchi')}</b>"]
             for key in LEVEL_ORDER:
-                mn, mx = p["levels"].get(key, (None, None))
-                lines.append(f"{LEVELS[key]['title']}: {_pct_range(mn, mx)}")
+                games, mn, mx = p["levels"].get(key, (0, None, None))
+                lines.append(f"{LEVELS[key]['title']}: {_pct_range(games, mn, mx)}")
             blocks.append("\n".join(lines))
         text = "🏆 <b>Reyting</b>\n\n" + "\n\n".join(blocks)
 
@@ -1161,34 +1285,49 @@ async def reset_leaderboard_execute(update: Update, context: ContextTypes.DEFAUL
 
 
 # ----------------------------------------------------------------------
-# 🎯 HAFTALIK SAVOL — har shanba 18:00 (Toshkent), reytingga qo'shilmaydi
+# 🎯 HAFTALIK SAVOL — har shanba (Toshkent): 17:50 da oldingi test natijasi,
+# 18:00 da yangi test. Reytingga qo'shilmaydi.
 # ----------------------------------------------------------------------
+_WEEKLY_BUSY = {"quiz": False, "result": False}   # bir vaqtda ikki marta ishga tushmasligi uchun
+
+
 async def weekly_quiz_job(context: ContextTypes.DEFAULT_TYPE):
     now = now_tk()
     if now.weekday() != 5:          # 5 = shanba
         return
     today = now.strftime("%Y-%m-%d")
-    if get_setting("last_weekly_quiz") == today:
-        return                      # bugun allaqachon yuborilgan
-    set_setting("last_weekly_quiz", today)
+    if get_setting("last_weekly_quiz") == today or _WEEKLY_BUSY["quiz"]:
+        return                      # bugun allaqachon yuborilgan (yoki hozir yuborilmoqda)
+    _WEEKLY_BUSY["quiz"] = True
+    try:
+        q_text, correct, *wrong = random.choice(QUESTIONS["easy"])
+        options = [correct] + list(wrong)
+        random.shuffle(options)
+        correct_pos = options.index(correct)
+        question = f"🎯 Haftalik savol\n\n{q_text}"[:300]
 
-    q_text, correct, *wrong = random.choice(QUESTIONS["easy"])
-    options = [correct] + list(wrong)
-    random.shuffle(options)
-    correct_pos = options.index(correct)
-    question = f"🎯 Haftalik savol\n\n{q_text}"[:300]
+        async def send_one(chat_id):
+            msg = await context.bot.send_poll(
+                chat_id=chat_id,
+                question=question,
+                options=options,
+                type=Poll.QUIZ,
+                correct_option_id=correct_pos,
+                is_anonymous=True,
+            )
+            # Natijani 17:50 da hisoblash uchun saqlab qo'yamiz
+            db_query(
+                "INSERT OR REPLACE INTO weekly_polls (poll_id, chat_id, message_id, correct_pos, sent_date, reported) "
+                "VALUES (?, ?, ?, ?, ?, 0)",
+                (msg.poll.id, msg.chat_id, msg.message_id, correct_pos, today),
+            )
 
-    async def send_one(chat_id):
-        await context.bot.send_poll(
-            chat_id=chat_id,
-            question=question,
-            options=options,
-            type=Poll.QUIZ,
-            correct_option_id=correct_pos,
-            is_anonymous=True,
-        )
+        su, fu, sg, fg = await broadcast_to_all(context.bot, send_one)
+        # "Yuborildi" belgisi yuborish tugagandan KEYIN qo'yiladi
+        set_setting("last_weekly_quiz", today)
+    finally:
+        _WEEKLY_BUSY["quiz"] = False
 
-    su, fu, sg, fg = await broadcast_to_all(context.bot, send_one)
     if OWNER_ID:
         try:
             await context.bot.send_message(
@@ -1200,12 +1339,82 @@ async def weekly_quiz_job(context: ContextTypes.DEFAULT_TYPE):
             pass
 
 
+async def weekly_result_job(context: ContextTypes.DEFAULT_TYPE):
+    """Shanba 17:50 da: oldingi haftalik testni yopib, natijasini OWNER'ga yuboradi."""
+    now = now_tk()
+    if now.weekday() != 5:
+        return
+    today = now.strftime("%Y-%m-%d")
+    if get_setting("last_weekly_result") == today or _WEEKLY_BUSY["result"]:
+        return
+    _WEEKLY_BUSY["result"] = True
+    try:
+        rows = db_query(
+            "SELECT poll_id, chat_id, message_id, correct_pos FROM weekly_polls "
+            "WHERE reported=0 AND sent_date < ?",
+            (today,), fetch="all",
+        )
+        if not rows:
+            set_setting("last_weekly_result", today)
+            return
+
+        voters = 0
+        correct_voters = 0
+        for poll_id, chat_id, message_id, pos in rows:
+            poll = None
+            for _attempt in range(2):
+                try:
+                    poll = await context.bot.stop_poll(chat_id, message_id)
+                    break
+                except RetryAfter as e:
+                    await asyncio.sleep(_retry_seconds(e) + 1)
+                except Exception as e:
+                    logger.warning(f"Testni yopib bo'lmadi ({chat_id}): {e}")
+                    break
+            if poll:
+                voters += poll.total_voter_count
+                if pos is not None and 0 <= pos < len(poll.options):
+                    correct_voters += poll.options[pos].voter_count
+            db_query("UPDATE weekly_polls SET reported=1 WHERE poll_id=?", (poll_id,))
+            await asyncio.sleep(0.05)
+        db_query("DELETE FROM weekly_polls WHERE reported=1")
+
+        pct = round(100 * correct_voters / voters) if voters else 0
+        set_setting("last_weekly_result", today)
+        if OWNER_ID:
+            try:
+                await context.bot.send_message(
+                    OWNER_ID,
+                    "📊 Oldingi haftalik test natijasi\n\n"
+                    f"👥 Ishlaganlar: {voters} kishi\n"
+                    f"✅ To'g'ri javob: {pct}%",
+                )
+            except Exception as e:
+                logger.warning(f"Haftalik natijani yuborib bo'lmadi: {e}")
+    finally:
+        _WEEKLY_BUSY["result"] = False
+
+
+def schedule_weekly_catchup(app):
+    """Bot shanba kuni vaqtida o'chiq bo'lib qolgan bo'lsa, qayta ishga tushganda tez orada yetkazadi."""
+    if not app.job_queue:
+        return
+    now = now_tk()
+    if now.weekday() != 5:
+        return
+    today = now.strftime("%Y-%m-%d")
+    t = now.time()
+    if t >= dtime(17, 50) and get_setting("last_weekly_result") != today:
+        app.job_queue.run_once(weekly_result_job, when=10)
+    if dtime(18, 0) <= t < dtime(23, 0) and get_setting("last_weekly_quiz") != today:
+        app.job_queue.run_once(weekly_quiz_job, when=40)   # natija yuborilgandan keyin
+
+
 # ----------------------------------------------------------------------
 # 📩 KEYHONGA MUROJAAT (foydalanuvchi ↔ admin to'g'ridan-to'g'ri xabar)
 # ----------------------------------------------------------------------
 async def contact_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if not is_admin(uid) and is_blocked(uid):
+    if not await message_sub_ok(update, context):
         return ConversationHandler.END
     await update.message.reply_text(
         "✍️ Xabaringizni yozing (matn, rasm yoki fayl bo'lishi mumkin), adminlarga yetkazamiz 📨\n\n"
@@ -2132,6 +2341,8 @@ async def on_startup(app: Application):
             except Exception:
                 pass
 
+    schedule_weekly_catchup(app)
+
 
 def main():
     if not BOT_TOKEN or not OWNER_ID:
@@ -2252,6 +2463,8 @@ def main():
 
     # Viktorina javoblari va guruh/chat a'zoligi o'zgarishlari
     app.add_handler(PollAnswerHandler(quiz_poll_answer))
+    # Majburiy kanallarga yuborilgan qo'shilish so'rovlari (zayavka)
+    app.add_handler(ChatJoinRequestHandler(join_request_update))
     app.add_handler(ChatMemberHandler(my_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
 
     # Guruhlarni ro'yxatga olish (alohida guruhda — asosiy handlerlarga xalaqit bermaydi)
@@ -2266,6 +2479,7 @@ def main():
         # Hamma vaqtlar Toshkent (UTC+5) bo'yicha
         app.job_queue.run_daily(daily_stats_job, time=dtime(9, 0, tzinfo=TZ))
         # Har kuni 18:00 da ishga tushadi, lekin faqat shanba kuni savol yuboradi
+        app.job_queue.run_daily(weekly_result_job, time=dtime(17, 50, tzinfo=TZ))
         app.job_queue.run_daily(weekly_quiz_job, time=dtime(18, 0, tzinfo=TZ))
     else:
         logger.warning("JobQueue mavjud emas — 'python-telegram-bot[job-queue]' o'rnatilganini tekshiring.")
