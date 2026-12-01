@@ -60,7 +60,6 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")    # <-- o'z Telegram ID raqam
 REQUIRED_CHANNELS = [
     {"id": "@keyhon", "title": "📢 Asosiy kanal", "url": "https://t.me/keyhon"},
     # Kerak bo'lsa yana qo'shishingiz mumkin:
-    {"id": "-1004446946920", "title": "📢Ikkinchi kanal", "url": "https://t.me/+4wdIhmwleHE1NTEy"},
     {"id": "-1003860693315", "title": "📢 Ikkinchi kanal", "url": "https://t.me/+3Fz0sY6URQNiNWVi"},
 ]
 
@@ -613,7 +612,10 @@ def build_admin_menu():
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-def menu_for(user_id: int):
+def menu_for(user_id: int, chat_id: int = None):
+    # Guruhda admin tugmalari ko'rsatilmaydi (guruhdagi hamma ko'rib qolmasligi uchun)
+    if chat_id is not None and chat_id < 0:
+        return build_user_menu()
     return build_admin_menu() if is_admin(user_id) else build_user_menu()
 
 
@@ -622,6 +624,12 @@ def menu_for(user_id: int):
 # ----------------------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    if update.effective_chat.type != "private":
+        # Guruhda: obuna so'ralmaydi, admin paneli ko'rsatilmaydi
+        await update.message.reply_text(
+            welcome_text(display_name(user)), reply_markup=build_user_menu()
+        )
+        return
     upsert_user(user)
     db_query("UPDATE users SET bot_blocked=0 WHERE user_id=?", (user.id,))
     cleanup_session(context, user.id)  # /start bosilsa, tugallanmagan o'yin bekor qilinadi
@@ -1038,7 +1046,10 @@ async def quiz_level_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"⏱ Har biriga: {lv['seconds']} soniya\n\n"
         f"Omad! 🍀 To'xtatish uchun pastdagi tugmani bosing 👇",
         parse_mode="HTML",
-        reply_markup=ReplyKeyboardMarkup([[KeyboardButton(BTN_STOP)]], resize_keyboard=True),
+        reply_markup=(
+            ReplyKeyboardMarkup([[KeyboardButton(BTN_STOP)]], resize_keyboard=True)
+            if chat_id > 0 else None
+        ),
     )
     await quiz_send_next(app, user.id)
 
@@ -1183,7 +1194,7 @@ async def quiz_finish(app, user_id: int, reason: str):
 
     try:
         await app.bot.send_message(
-            s["chat_id"], text, parse_mode="HTML", reply_markup=menu_for(user_id)
+            s["chat_id"], text, parse_mode="HTML", reply_markup=menu_for(user_id, s["chat_id"])
         )
     except Exception as e:
         logger.warning(f"Viktorina natijasini yuborib bo'lmadi ({user_id}): {e}")
@@ -1204,7 +1215,7 @@ async def quiz_stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await quiz_finish(context.application, uid, "stop")
     else:
         await update.message.reply_text(
-            "ℹ️ Hozir o'yin boshlanmagan.", reply_markup=menu_for(uid)
+            "ℹ️ Hozir o'yin boshlanmagan.", reply_markup=menu_for(uid, update.effective_chat.id)
         )
 
 
@@ -1249,7 +1260,7 @@ async def leaderboard_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = "🏆 <b>Reyting</b>\n\n" + "\n\n".join(blocks)
 
     keyboard = None
-    if is_admin(update.effective_user.id):
+    if is_admin(update.effective_user.id) and update.effective_chat.type == "private":
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🗑 Reytingni tozalash", callback_data="reset_leaderboard_confirm")]
         ])
@@ -2215,7 +2226,51 @@ async def daily_stats_job(context: ContextTypes.DEFAULT_TYPE):
 # ----------------------------------------------------------------------
 # ASOSIY MATN ROUTERI — pastki tugmalarni ushlaydi (faqat shaxsiy chatda)
 # ----------------------------------------------------------------------
+ANON_ADMIN_ID = 1087968824   # guruhda "anonim admin" sifatida yozganda Telegram shu ID ni beradi
+
+
+async def group_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Guruhdagi xabarlar: obuna so'ralmaydi, admin paneli yo'q, notanish matnga javob berilmaydi."""
+    msg = update.message
+    user = update.effective_user
+    text = msg.text
+    if not user or (user.is_bot and not msg.sender_chat):
+        return
+    uid = user.id
+    if is_blocked(uid) and not is_admin(uid):
+        return
+    sessions = _sessions(context.application)
+
+    if text == BTN_STOP:
+        if uid in sessions:
+            return await quiz_stop_command(update, context)
+        return
+    if uid in sessions:
+        return  # o'yin paytidagi boshqa xabarlarga guruhda javob berilmaydi
+
+    if text == BTN_GAME:
+        if uid == ANON_ADMIN_ID:
+            await msg.reply_text(
+                "ℹ️ Anonim admin rejimida viktorina ishlamaydi. Anonimlikni o'chirib qayta urinib ko'ring."
+            )
+            return
+        return await game_start(update, context)
+    if text == BTN_LEADERBOARD:
+        return await leaderboard_view(update, context)
+    if text == BTN_FAVORITES:
+        return await favorites_view(update, context)
+    if text in (BTN_SEARCH, BTN_CONTACT):
+        await msg.reply_text("ℹ️ Bu bo'lim faqat botning shaxsiy chatida ishlaydi.")
+        return
+
+    row = db_query("SELECT id FROM categories WHERE name=?", (text,), fetch="one")
+    if row:
+        await send_category_content(context, update.effective_chat.id, uid, row[0], text)
+
+
 async def main_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return await group_router(update, context)
     user = update.effective_user
     text = update.message.text
     upsert_user(user)
@@ -2447,8 +2502,8 @@ def main():
     app.add_handler(block_user_conv)
     app.add_handler(restore_conv)
 
-    app.add_handler(CommandHandler("start", start, filters=private))
-    app.add_handler(CommandHandler("stop", quiz_stop_command, filters=private))
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("stop", quiz_stop_command))
     app.add_handler(CommandHandler("cancel", cancel, filters=private))
 
     app.add_handler(CallbackQueryHandler(check_sub_callback, pattern="^check_sub$"))
@@ -2471,8 +2526,8 @@ def main():
     # Guruhlarni ro'yxatga olish (alohida guruhda — asosiy handlerlarga xalaqit bermaydi)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, track_group), group=1)
 
-    # Pastki tugmalarni ushlaydigan umumiy router — eng oxirida, faqat shaxsiy chatda
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & private, main_router))
+    # Pastki tugmalarni ushlaydigan umumiy router — eng oxirida (guruhda ham ishlaydi, lekin admin paneli va obunasiz)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, main_router))
 
     app.add_error_handler(error_handler)
 
